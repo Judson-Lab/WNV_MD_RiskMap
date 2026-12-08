@@ -1,1 +1,2 @@
+Data/Environmental_covariates/wc2.1_30s_elev.tif filter=lfs diff=lfs merge=lfs -text
 *.tif filter=lfs diff=lfs merge=lfs -text

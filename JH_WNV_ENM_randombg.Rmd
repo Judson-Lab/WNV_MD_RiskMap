@@ -1,0 +1,842 @@
+---
+title: "JH_WNV_ENM_randombg"
+output: html_document
+date: "`r Sys.Date()`"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+
+```
+
+  code adapted from https://jamiemkass.github.io/ENMeval/
+
+  
+  
+## Load packages
+
+```{r}
+library(pacman)
+
+p_load(geodata, 
+       tidyverse, 
+       terra, 
+       sf, 
+       ENMeval,
+       dismo,
+       ecospat,
+       caret, 
+       spatstat,
+       sparr,
+       tidyterra,
+       ggplot2,
+       ggspatial,
+       thematic,
+       patchwork,
+       paletteer,
+       gt,
+       tigris
+)
+```
+
+## Set seed for reproducibility
+
+```{r}
+set.seed(15) #set random seed in order to reproduce this analysis
+```
+
+## Import shapefile
+
+```{r}
+md_sf <- st_read("../shapefile/MD_ENM_boundary.shp") 
+
+md_bioclim <- md_sf
+
+md_sf <- st_transform(md_sf, 32618)
+
+st_crs(md_sf)
+
+md_vect <- terra::vect(md_sf)
+
+plot(md_sf)
+```
+
+## Import mean annual NDVI - averaged from 2013-2024
+
+```{r}
+ndvi <- rast("../data/Mean_NDVI_MD_2013_2024.tif")
+
+new_crs <- "EPSG:32618"
+
+ndvi <- project(ndvi, new_crs, method = "bilinear")
+
+names(ndvi) <- "NDVI"
+
+
+# create template with extent of shapefile
+template <- crop(ndvi, md_vect)
+template <- mask(template, md_vect)
+
+plot(template)
+
+
+crs(template)
+#writeRaster(template, "template_raster.tif", overwrite = TRUE)
+
+
+
+```
+
+```{r}
+imp_sur <- rast("../data/imp_sur_md.tif")
+```
+
+
+```{r}
+# install.packages("devtools")
+# library(devtools)
+# install_git("https://gitlabext.wsl.ch/karger/rchelsa.git")
+
+library(Rchelsa)
+
+md_extent <- as.vector(terra::ext(md_bioclim))
+
+bio_vars <- c(
+  "bio01", "bio02", "bio03", "bio04",
+  "bio05", "bio06", "bio07",
+  "bio10", "bio11", "bio12",
+  "bio13", "bio14", "bio15", "bio16",
+  "bio17"
+)
+
+bioclim_rasters <- lapply(bio_vars, function(v) {
+  getChelsa(
+    var = v,
+    extent = md_extent,
+    dataset = "CHELSA-bioclim",
+    date = "1981-2010"
+  )
+})
+
+names(bioclim_rasters) <- c("annual_mean_temp", "mean_diurnal_range_temp", "isothermality",
+                "temp_seasonality", "max_temp_warmest_month", "min_temp_coldest_month",
+                "temp_annual_range", 
+                "mean_temp_warmest_quarter", "mean_temp_coldest_quarter", "annual_precip",
+                "precip_wettest_month", "precip_driest_month", "precip_seasonality",
+                "precip_wettest_quarter", "precip_driest_quarter")
+
+
+bioclim <- rast(bioclim_rasters) %>% 
+  terra::project(template, method = "bilinear") %>%
+  terra::crop(template) %>%
+  terra::mask(template)
+
+plot(bioclim)
+```
+
+## Import elevation
+
+```{r}
+ # elevation data
+elev <- rast("../data/elevation/wc2.1_30s/wc2.1_30s_elev.tif")
+
+elev <- elev %>%
+  terra::project(template, method = "bilinear") %>%
+  terra::crop(template) %>%
+  terra::mask(template)
+
+plot(elev)
+
+names(elev) <- "elevation"
+```
+
+## Import population density - UN adjusted, 2020, 1km
+
+source: https://data.apps.fao.org/catalog/dataset/304c21fb-0f5a-44ad-9948-2af6a7144fb5
+
+```{r}
+pop <- rast("../md_pop_over_60_density_1km_clean.tif")
+
+pop <- pop %>%
+  terra::project(template, method = "bilinear") %>%
+  terra::crop(template) %>%
+  terra::mask(template)
+
+
+names(pop) <- "population_density_over_60"
+```
+
+
+## Import american robin abundance, June 2023
+```{r}
+robin_june <- rast("../data/June2023_median_RobinAbundance.tif")
+```
+
+
+## Import built-up surface area
+
+```{r}
+built <- rast("../data/GHSL_Mean_BuiltSurface_10_25_MD.tif") 
+
+built <- built %>% 
+  terra::project(template, method = "bilinear") %>% 
+  terra::crop(template) %>% 
+  terra::mask(template)
+
+names(built) <- "built-up surface area"
+```
+
+
+## Import NDWI 
+
+```{r}
+ndwi <- rast("../data/Mean_NDWI_MD_2013_2024.tif") 
+
+ndwi <- ndwi %>% 
+  terra::project(template, method = "bilinear") %>% 
+  terra::crop(template) %>% 
+  terra::mask(template)
+
+plot(ndwi)
+
+```
+
+## Check covariance among covariates
+```{r}
+# Align to the template
+ndvi_aligned <- terra::resample(ndvi, template, method = "bilinear")
+pop_aligned  <- terra::resample(pop, template, method = "bilinear")
+elev_aligned <- terra::resample(elev, template, method = "bilinear")
+built_aligned <- terra::resample(built, template, method = "bilinear")
+robin_aligned <- terra::resample(robin_june, template, method = "bilinear")
+bio_aligned <- terra::resample(bioclim, template, method = "bilinear")
+ndwi_aligned <- terra::resample(ndwi, template, method = "bilinear")
+imp_sur_aligned <- terra::resample(imp_sur, template, method = "bilinear")
+
+
+# Stack all layers
+envs <- c(bio_aligned, ndvi_aligned, elev_aligned, pop_aligned,
+          built_aligned, robin_aligned, ndwi_aligned, imp_sur_aligned)
+
+names(envs)
+
+# scale all covariates
+envs <- scale(envs)
+
+# Create a mask for cells valid in all layers
+valid_cells <- app(envs, fun = function(...) all(!is.na(c(...))))
+
+# remove bio8, bio9, bio18, bio19 (Booth, 2022, Judson et al., 2024)
+# removed quarterly variables due to discontinuities
+# removed bivariate combinations (temp annual range, diurnal range, isothermality)
+envs <- envs[[names(envs) %in% c("annual_mean_temp", 
+                "temp_seasonality", "max_temp_warmest_month",
+                "annual_precip", "precip_wettest_month", "precip_driest_month", 
+                "precip_seasonality", 
+                 "elevation",  "population_density_over_60", "NDVI",
+                "built-up surface area", "robin_abundance_june", "impervious_surface", "NDWI_mean")]]
+
+# Apply mask to the whole stack
+envs <- mask(envs, valid_cells, maskvalue = 0)
+
+# Pull data as a data.frame
+vals <- as.data.frame(envs, xy = FALSE)
+
+# remove any NAs
+vals <- na.omit(vals)
+
+summary(vals) # checking for no NAs
+
+# run correlation matrix
+cor_mat <- cor(vals, use = "pairwise.complete.obs")
+
+cor_mat
+
+# ID highly correlated variables
+to_remove <- findCorrelation(cor_mat, cutoff = 0.7, verbose = TRUE)
+
+# Pull variables to keep 
+vars_keep <- colnames(cor_mat)[-to_remove]
+vars_keep
+
+# subset raster
+envs_filtered_pop <- envs[[vars_keep]]
+
+plot(envs_filtered_pop)
+
+```
+
+```{r}
+final_var <- c("temp_seasonality", "annual_precip", "population_density_over_60",
+               "robin_abundance_june", "NDWI_mean")
+
+envs_filtered_pop <- envs[[final_var]]
+
+names(envs_filtered_pop)
+
+plot(envs_filtered_pop)
+```
+
+
+
+## Import case data
+
+```{r}
+occs_train <- readRDS("occs_train.rds")
+occs_test <- readRDS("occs_test.rds")
+
+
+# extract climatic variables at occurrences and check for occurrences with NAs for environmental variables
+occs.z <- terra::extract(envs_filtered_pop, occs_train, ID = FALSE, xy = TRUE)
+
+occs.na <- which(rowSums(is.na(occs.z)) > 0)
+
+
+print(nrow(occs_train))
+print(nrow(occs_test))
+```
+
+## Create background sampling points 
+
+```{r}
+bg <- spatSample(
+  envs_filtered_pop,
+  size = 10000,
+  na.rm = TRUE,
+  xy = TRUE,
+  values = FALSE
+) %>% 
+  as.data.frame()
+
+colnames(bg) <- colnames(occs_train)
+
+# check coverage of background points
+plot(envs_filtered_pop[[1]])
+points(bg, pch = 20, cex = 0.2)
+```
+
+
+## Partition using checkerboard 
+```{r}
+
+cb2 <- get.checkerboard(occs_train, envs_filtered_pop, bg, aggregation.factor = c(5,6))
+evalplot.grps(pts = occs_train, pts.grp = cb2$occs.grp, envs = envs_filtered_pop)
+
+table(cb2$occs.grp)
+table(cb2$bg.grp)
+
+occs.y <- terra::extract(envs_filtered_pop, occs_train, ID = FALSE, xy = TRUE) %>% 
+  dplyr::select(-c(x,y))
+
+# Plotting the background points on checkerboard
+evalplot.grps(pts = bg, pts.grp = cb2$bg.grp, envs = envs_filtered_pop)
+
+# extract predictor variable values at background localities
+bg.z <- cbind(bg, terra::extract(envs_filtered_pop, bg, ID = FALSE, xy = FALSE)) %>% 
+  dplyr::select(-c(x,y))
+
+
+# plot histograms or rasters of MESS predictions with each partition as the reference.
+evalplot.envSim.hist(occs.z = occs.y, bg.z = bg.z, occs.grp = cb2$occs.grp, 
+                     bg.grp = cb2$bg.grp, ref.data = "occs_train")
+
+```
+
+## Model with simple FC
+```{r}
+user.grp2 <- list(occs.grp = cb2$occs.grp, 
+                 bg.grp = cb2$bg.grp)
+
+names(envs_filtered_pop)
+m_kd_bias <- ENMevaluate(occs = occs_train, 
+                   envs = envs_filtered_pop, 
+                   bg = bg, 
+                   algorithm = 'maxnet', 
+                   partitions = "user",
+                   user.grp = user.grp2,
+                   tune.args = list(fc = c("L"), 
+                                    rm = c(0.5, 1, 1.5, 2, 2.5, 3, 3.5, 4, 4.5, 5)))
+
+```
+
+```{r}
+# Overall results
+m_kd_bias.res <- eval.results(m_kd_bias)
+m_kd_bias.res
+
+```
+
+```{r}
+#select models with the highest average validation CBI, and to break ties, with the lowest average test omission rate
+opt.seq_kd_bias <- m_kd_bias.res %>%
+  filter(cbi.val.avg == max(cbi.val.avg)) %>%
+  filter(or.10p.avg == min(or.10p.avg))
+
+opt.seq_kd_bias 
+
+opt.tune <- as.character(opt.seq_kd_bias$tune.arg)
+
+# partition results
+partitions <- eval.results.partitions(m_kd_bias) %>% 
+  filter(tune.args == opt.tune)
+
+partitions
+
+metrics = opt.seq_kd_bias %>%
+  mutate(auc.val_low =  auc.val.avg - auc.val.sd,
+         auc.val_high = auc.val.avg + auc.val.sd,
+         cbi.val_low = cbi.val.avg - cbi.val.sd,
+         cbi.val_high = cbi.val.avg + cbi.val.sd,
+         or10_low = or.10p.avg - or.10p.sd,
+         or10_high = or.10p.avg + or.10p.sd) %>% 
+  pivot_longer(cols = c(auc.val.avg, auc.val_low, auc.val_high,
+                        cbi.val_high, cbi.val_low, cbi.val.avg,
+                        or10_low, or10_high, or.10p.avg),
+               names_to = "metric",
+               values_to = "value") %>% 
+  dplyr::select(metric, value) 
+
+metrics
+```
+
+## Optimal model response curves
+```{r fig.height=6, fig.width = 6}
+mod.seq_kd_bias <- eval.models(m_kd_bias)[[opt.seq_kd_bias$tune.args]] #select optimal model
+
+mod.seq_kd_bias$betas # non-zero coefficients in model
+
+# Open TIFF device
+tiff(filename = "Results_random_bg/ENM_response_curves.tif",
+     width = 180, height = 120, units = "mm", res = 300, compression = "lzw")
+
+plot(mod.seq_kd_bias, type = "cloglog") #plot response curves
+
+dev.off()
+
+plot(mod.seq_kd_bias, type = "cloglog")
+```
+
+```{r}
+pred.seq_kd_bias <- eval.predictions(m_kd_bias)[[as.character(opt.seq_kd_bias$tune.args)]] #prediction based on selected optimal model above
+plot(pred.seq_kd_bias)
+points(eval.occs(m_kd_bias), pch = 21, bg = eval.occs.grp(m_kd_bias))
+
+writeRaster(pred.seq_kd_bias, "Results_random_bg/env_suitability_pred.tif", overwrite = TRUE)
+
+```
+
+```{r include = FALSE}
+#pred_map <- rast("Results/env_suitability_pred.tif")
+```
+
+# Evaluate model on test points 
+```{r}
+# create a vector of suitability predictions
+pred_vec <- pred.seq_kd_bias[]
+pred_vec <- pred_vec[is.finite(pred_vec)]   # drops NA, NaN, Inf
+
+summary(pred_vec)
+
+# range should be 0-1
+range(pred_vec)
+
+# extract suitability at test occurrence locations
+coords_test <- as.matrix(occs_test[, c("x","y")])
+
+test.df <- terra::extract(pred.seq_kd_bias, coords_test)
+# pull numeric vector
+test.vals <- test.df[,1]
+
+
+test_cbi <- ecospat.boyce(pred_vec, test.vals)
+test_cbi$cor
+
+
+# calculate test OR10
+# extract suitability at training locations
+coords_train <- as.matrix(occs_train[, c("x","y")])
+train_vals <- terra::extract(pred.seq_kd_bias, coords_train)[,1]
+
+# compute 10th percentile threshold
+th_or10 <- quantile(train_vals, 0.10, na.rm = TRUE) #0.28
+th_or10
+
+# compute test data OR10
+OR10_test <- mean(test.vals < th_or10)
+OR10_test
+
+print(test.vals)
+
+
+sens_OR10_test <- mean(test.vals >= th_or10)
+sens_OR10_test
+
+plot(pred.seq_kd_bias, axes = FALSE, box = FALSE)
+points(occs_test, pch=20, col="red")
+
+
+suitability_map_cont <- ggplot() +
+  geom_spatraster(data = pred.seq_kd_bias) +
+    # geom_point(
+    # data = occs_test,
+    # aes(x = x, y = y, color = occ_label)) +
+  paletteer::scale_fill_paletteer_c("grDevices::Mako", name = "Environmental Suitability", na.value = "transparent",
+                                    direction = -1) +
+    theme_bw() + #Clean theme
+  theme(
+    panel.grid.major = element_blank(),  # Remove major grid lines
+    panel.grid.minor = element_blank(),  # Remove minor grid lines
+    axis.ticks = element_blank(), # Remove axis ticks,
+    axis.text = element_blank(),  # Remove axis text (coordinate degrees)
+    axis.title.x = element_blank(),
+    axis.title.y = element_blank(),
+    panel.border = element_blank()
+) +
+  coord_sf(crs = "EPSG:32618", expand = FALSE) +
+    annotation_scale(
+    location   = "bl",
+    width_hint = 0.25,
+    text_cex   = 0.55,
+    line_width = 0.6,
+    pad_x      = unit(0.5, "npc"),
+    pad_y      = unit(0.03, "npc")
+  ) +
+  annotation_north_arrow(
+    location = "br",
+    which_north = "true",
+    height = unit(0.8, "cm"),
+    width  = unit(0.8, "cm"),
+    pad_x  = unit(0.02, "npc"),
+    pad_y  = unit(0.02, "npc"),
+  style = north_arrow_fancy_orienteering()
+)
+
+suitability_map_cont
+```
+
+```{r}
+ggsave(
+filename = file.path(
+"Results_random_bg/Cont_Suitability.tiff"),
+plot = suitability_map_cont,
+device = "tiff",
+dpi = 300,
+width = 180,
+height = 120,
+units = "mm",
+compression = "lzw"
+)
+```
+
+
+# Save ENM inputs for SDMtune
+```{r}
+write.csv(bg, "Results_random_bg/bg.csv")
+write.csv(occs_train, "Results_random_bg/occs_train.csv")
+write.csv(occs_test, "Results_random_bg/occs_test.csv")
+writeRaster(envs_filtered_pop, "Results_random_bg/envs.tif", overwrite = TRUE)
+```
+
+## MTP Threshold map
+Source: https://github.com/jamiemkass/ENMeval/issues/53
+```{r}
+names(eval.predictions(m_kd_bias))
+
+# Pull out the spatial predictions for best model
+pred.r <- eval.predictions(m_kd_bias)[[opt.tune]]
+
+# extract occ coordinates
+occ.xy <- m_kd_bias@occs[, 1:2]
+
+# Extract the predicted values for all presence points
+pred.vals <- raster::extract(pred.r, occ.xy)
+
+# Minimum training presence threshold
+or.min.threshold <- pred.r > min(pred.vals)
+
+# convert pred vals to vector
+pred.vect <- pred.vals[, 2]
+
+mtp_threshold <- min(pred.vect)
+
+sens_mtp_test <- mean(test.vals >= mtp_threshold)
+sens_mtp_test
+
+# To impose the 10% presence threshold, first find how many records represent 10% of the records
+n10 <- ceiling(length(pred.vect) * 0.1)
+
+# Then impose the 10% threshold
+or.10.threshold <- pred.r > sort(pred.vect)[n10]
+
+or10_threshold_value <- sort(pred.vect)[n10]
+
+
+# Plot to visualize
+par(mfrow=c(2,2))
+plot(pred.r, main='Continous')
+points(eval.occs(m_kd_bias), pch=10, bg = eval.occs.grp(m_kd_bias))
+
+plot(or.min.threshold, main='Min omission threshold')
+points(eval.occs(m_kd_bias), pch=10, bg = eval.occs.grp(m_kd_bias))
+
+plot(or.10.threshold, main='10% omission threshold')
+points(eval.occs(m_kd_bias), pch=10, bg = eval.occs.grp(m_kd_bias))
+
+# convert spatraster to df
+or_min_df <- as.data.frame(or.min.threshold, xy = TRUE) 
+
+or_min_df <- or_min_df %>% 
+   rename(Suitability = opt.tune) %>% 
+   mutate(Suitability = factor(Suitability))
+
+occ.xy$occ_label <- "Training Occurrences"
+
+
+or_min_map <- ggplot() +
+  geom_raster(data = or_min_df, aes(x = x, y = y, fill = Suitability)) +
+  scale_fill_manual(values = c("FALSE" = "lightgrey", "TRUE" = "palegreen3")) +
+    geom_point(
+    data = occ.xy,
+    aes(x = x, y = y, color = occ_label),
+    size = 1
+  ) +
+  scale_color_manual(
+    name = "Points",
+    values = c("Training Occurrences" = "black")
+  ) +
+  coord_sf(crs = "EPSG:32618", expand = FALSE) +
+  labs(title = "Minimum Training Presence Threshold") +
+  theme_bw() + #Clean theme
+  theme(
+    panel.grid.major = element_blank(),  # Remove major grid lines
+    panel.grid.minor = element_blank(),  # Remove minor grid lines
+    axis.ticks = element_blank(), # Remove axis ticks,
+    axis.text = element_blank(),  # Remove axis text (coordinate degrees)
+    axis.title.x = element_blank(),
+    axis.title.y = element_blank(),
+    panel.border = element_blank()
+  ) +
+    annotation_scale(
+    location   = "bl",
+    width_hint = 0.25,
+    text_cex   = 0.55,
+    line_width = 0.6,
+    pad_x      = unit(0.5, "npc"),
+    pad_y      = unit(0.03, "npc")
+  ) +
+  annotation_north_arrow(
+    location = "br",
+    which_north = "true",
+    height = unit(0.8, "cm"),
+    width  = unit(0.8, "cm"),
+    pad_x  = unit(0.02, "npc"),
+    pad_y  = unit(0.02, "npc"),
+  style = north_arrow_fancy_orienteering()
+)
+
+or_min_map
+
+ggsave(
+filename = file.path("Results_random_bg/OR_min_suitability_map.tiff"),
+plot = or_min_map,
+device = "tiff",
+dpi = 300,
+width = 180,
+height = 120,
+units = "mm",
+compression = "lzw"
+)
+
+```
+
+```{r}
+# extract suitability at bg locations
+bg_train <- as.matrix(bg[, c("x","y")])
+bg_vals <- terra::extract(pred.seq_kd_bias, bg_train)[,1]
+
+
+e <- evaluate(
+  p = train_vals,
+  a = bg_vals
+)
+
+maxSSS_th <- threshold(e, "spec_sens")
+
+sens_maxSSS_test <- mean(test.vals >= maxSSS_th)
+sens_maxSSS_test
+```
+
+# Sensitivity table
+```{r}
+sens_thr_tbl <- tibble(
+  Threshold = c("MTP", "OR10","MaxSSS"),
+  `Threshold value` = c(mtp_threshold, th_or10, maxSSS_th),
+  Sensitivity_value = c(sens_mtp_test, sens_OR10_test, sens_maxSSS_test
+))
+
+sens_thr_tbl
+
+sens_thr_tbl_gt <- sens_thr_tbl %>%
+  mutate(`Sensitivity (%)` = Sensitivity_value * 100) %>%
+  dplyr::select(Threshold, `Threshold value`, `Sensitivity (%)`) %>%
+  gt() %>%
+  fmt_number(columns = c("Threshold value", "Sensitivity (%)"), decimals = 2)
+
+
+sens_thr_tbl_gt
+
+gtsave(sens_thr_tbl_gt, "Results_random_bg/ENMeval_Sensitivity_table.docx")
+```
+
+
+# OR 10% Threshold map
+```{r}
+# convert spatraster to df
+or_10_df <- as.data.frame(or.10.threshold, xy = TRUE) 
+
+or_10_df <- or_10_df %>% 
+   rename(Suitability = opt.tune) %>% 
+   mutate(Suitability = factor(Suitability))
+
+
+or_10_map <- ggplot() +
+  geom_raster(data = or_10_df, aes(x = x, y = y, fill = Suitability)) +
+  scale_fill_manual(values = c("FALSE" = "lightgrey", "TRUE" = "palegreen3")) +
+    geom_point(
+    data = occ.xy,
+    aes(x = x, y = y, color = occ_label),
+    size = 1
+  ) +
+  scale_color_manual(
+    name = "Points",
+    values = c("Training Occurrences" = "black")
+  ) +
+  coord_sf(crs = "EPSG:32618", expand = FALSE) +
+  labs(title = "10% OR Threshold") +
+  theme_bw() + #Clean theme
+  theme(
+    panel.grid.major = element_blank(),  # Remove major grid lines
+    panel.grid.minor = element_blank(),  # Remove minor grid lines
+    axis.ticks = element_blank(), # Remove axis ticks,
+    axis.text = element_blank(),  # Remove axis text (coordinate degrees)
+    axis.title.x = element_blank(),
+    axis.title.y = element_blank(),
+    panel.border = element_blank()
+  ) +
+    annotation_scale(
+    location   = "bl",
+    width_hint = 0.25,
+    text_cex   = 0.55,
+    line_width = 0.6,
+    pad_x      = unit(0.5, "npc"),
+    pad_y      = unit(0.03, "npc")
+  ) +
+  annotation_north_arrow(
+    location = "br",
+    which_north = "true",
+    height = unit(0.8, "cm"),
+    width  = unit(0.8, "cm"),
+    pad_x  = unit(0.02, "npc"),
+    pad_y  = unit(0.02, "npc"),
+  style = north_arrow_fancy_orienteering()
+)
+
+or_10_map
+
+ggsave(
+filename = file.path("Results_random_bg/OR_10_suitability_map.tiff"),
+plot = or_10_map,
+device = "tiff",
+dpi = 300,
+width = 180,
+height = 120,
+units = "mm",
+compression = "lzw"
+)
+```
+
+
+## Suitability Map based on MTP and OR10 thresholds
+```{r}
+# realign with template for bivariate mapping
+pred.full <- terra::mask(terra::extend(pred.r, template), template)
+
+# classify into 1, 2, 3
+suit_class <- ifel(pred.full < mtp_threshold, 1,
+                   ifel(pred.full < or10_threshold_value, 2, 3))
+
+levels(suit_class) <- data.frame(
+  ID = 1:3,
+  class = c("Low", "Moderate", "High")
+)
+
+plot(suit_class)
+
+ggplot() +
+  theme_minimal(base_size = 14) +  # Set a minimal theme for the map
+  geom_raster(data = suit_class, mapping = aes(x = x, y = y, fill = class), show.legend = FALSE) +
+  geom_sf(data = md_vect, fill = NA, color = "black", linewidth = 0.10)
+
+
+writeRaster(suit_class, "Results_random_bg/env_suitability_thresholds.tif", overwrite = TRUE)
+```
+
+
+# Suitability - low, moderate, high
+Low suitability: less than MTP thresholds
+Moderate suitability: between MTP and 10p thresholds
+High suitability: greater than 10p threshold
+
+Categorization similar to https://www.mdpi.com/1660-4601/15/2/187#Materials_and_Methods>
+```{r}
+# convert spatraster to df
+pred_df <- as.data.frame(pred.r, xy = TRUE)
+
+pred_df <- pred_df %>%
+   rename(Suitability = opt.tune) %>%
+   mutate(Category = case_when(
+     Suitability < mtp_threshold ~ "Low",
+     Suitability >= mtp_threshold & Suitability <= or10_threshold_value ~ "Moderate",
+     Suitability > or10_threshold_value ~ "High"
+   ))
+
+table(pred_df$Category)
+
+color_categories <- c("Low" = "#D3D3D3", "Moderate" = "#7FBBD2", "High" = "#159ED0")
+
+pred_df$Category <- factor(pred_df$Category, levels = c("Low", "Moderate", "High"))
+
+suitability_category_map <- ggplot() +
+  geom_raster(data = pred_df, aes(x = x, y = y, fill = Category)) +
+  scale_fill_manual(values = color_categories, name = "Suitability Category") +
+  # geom_point(data = occ.xy,
+  #            aes(x = x, y = y),
+  #                color = "black",
+  #                size = 1) +
+  coord_sf(crs = "EPSG:32618", expand = FALSE) +
+  theme_bw() + #Clean theme
+  theme(
+    panel.grid.major = element_blank(),  # Remove major grid lines
+    panel.grid.minor = element_blank(),  # Remove minor grid lines
+    axis.ticks = element_blank(), # Remove axis ticks,
+    axis.text = element_blank(),  # Remove axis text (coordinate degrees)
+    axis.title.x = element_blank(),
+    axis.title.y = element_blank(),
+    panel.border = element_blank()
+  ) 
+
+suitability_category_map
+```
+
+```{r}
+ggsave(
+filename = file.path("Results_random_bg/environmental_suitability_categories.tiff"),
+plot = suitability_category_map,
+device = "tiff",
+dpi = 300,
+width = 180,
+height = 120,
+units = "mm",
+compression = "lzw"
+)
+```
